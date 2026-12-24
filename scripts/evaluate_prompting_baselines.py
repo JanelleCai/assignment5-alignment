@@ -100,13 +100,20 @@ def main() -> None:
     print(f"Wrote {len(completions)} responses to {output_path}")
 
     n = len(completions)
-    print(
-        f"[{args.prompt}] n={n} | accuracy={both_correct / n:.3f} | "
-        f"(1) format=1,answer=1: {both_correct} | "
-        f"(2) format=1,answer=0: {format_correct} | "
-        f"(3) format=0,answer=0: {none_correct}",
-        flush=True,
-    )
+    summary = {
+        "prompt": args.prompt,
+        "model_id": args.model_id,
+        "n": n,
+        "accuracy": both_correct / n,
+        "format_1_answer_1": both_correct,
+        "format_1_answer_0": format_correct,
+        "format_0_answer_0": none_correct,
+        "seed": args.seed,
+    }
+    summary_path = output_dir / f"{args.prompt}_summary.json"
+    summary_path.write_text(json.dumps(summary, indent=2) + "\n")
+    print(f"[{args.prompt}] {json.dumps(summary)}", flush=True)
+    print(f"Wrote summary to {summary_path}", flush=True)
 
 
 if __name__ == "__main__":
