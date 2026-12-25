@@ -46,7 +46,54 @@ def run_tokenize_prompt_and_output(
                 with labels, with value 1 where the corresponding label token
                 is part of the response and 0 otherwise.
     """
-    raise NotImplementedError
+    bsz = len(prompt_strs)
+
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    unpadded_toks = []
+    max_len = 0
+
+    for i, prompt_str in enumerate(prompt_strs):
+        output_str = output_strs[i]
+        prompt_toks = torch.tensor(tokenizer(prompt_str)["input_ids"])
+        output_toks = torch.tensor(tokenizer(output_str)["input_ids"])
+        # toks = torch.tensor(result["input_ids"])
+        max_len = max(max_len, len(prompt_toks) + len(output_toks) - 1)
+        unpadded_toks.append((prompt_toks, output_toks))
+
+    input_ids = torch.empty(bsz, max_len)
+    labels = torch.empty(bsz, max_len)
+    response_masks = torch.empty(bsz, max_len)
+    print("max len: ", max_len)
+
+    for i, toks in enumerate(unpadded_toks):
+        prompt_toks, output_toks = toks
+        len_prompt = len(prompt_toks)
+        len_output = len(output_toks)
+        len_tot = len_prompt + len_output
+
+        padding = torch.full(
+            (max_len - len_tot + 1, ),
+            fill_value=tokenizer.pad_token_id
+        )
+        # print("catted:", torch.cat((toks[:-1], padding)))
+        # print("padding only:", padding)
+        input_ids[i] = torch.cat((prompt_toks, output_toks, padding))[:-1]
+        labels[i] = torch.cat((prompt_toks, output_toks, padding))[1:]
+        response_mask = torch.full(
+            (max_len, ),
+            fill_value=False,
+        )
+        response_mask[len_prompt - 1:len_prompt + len_output - 1] = True
+        print("response mask ", response_mask)
+        # print("response mask i size", response_mask)
+        response_masks[i] = response_mask
+    return {
+        "input_ids": input_ids,
+        "labels": labels,
+        "response_mask": response_masks
+    }
 
 
 def run_get_response_log_probs(
@@ -82,7 +129,18 @@ def run_get_response_log_probs(
                 entropy for each position (present only if
                 return_token_entropy=True).
     """
-    raise NotImplementedError
+    logits = model(input_ids).logits
+    labels = torch.unsqueeze(labels, -1)
+    full_probs = torch.softmax(logits, -1)
+    full_logprobs = torch.log_softmax(logits, -1)
+    log_probs = torch.gather(full_logprobs, -1, labels).squeeze(-1)
+
+    if return_token_entropy:
+        prod = full_probs * full_logprobs
+        entropy = -torch.sum(prod, -1)
+        return {"log_probs": log_probs, "token_entropy": entropy} 
+    else:
+        return {"log_probs": log_probs}
 
 
 def run_compute_rollout_rewards(
