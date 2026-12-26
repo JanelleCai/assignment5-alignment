@@ -62,10 +62,9 @@ def run_tokenize_prompt_and_output(
         max_len = max(max_len, len(prompt_toks) + len(output_toks) - 1)
         unpadded_toks.append((prompt_toks, output_toks))
 
-    input_ids = torch.empty(bsz, max_len)
-    labels = torch.empty(bsz, max_len)
-    response_masks = torch.empty(bsz, max_len)
-    print("max len: ", max_len)
+    input_ids = torch.empty(bsz, max_len, dtype=torch.int)
+    labels = torch.empty(bsz, max_len, dtype=torch.int)
+    response_masks = torch.empty(bsz, max_len, dtype=torch.int)
 
     for i, toks in enumerate(unpadded_toks):
         prompt_toks, output_toks = toks
@@ -77,8 +76,6 @@ def run_tokenize_prompt_and_output(
             (max_len - len_tot + 1, ),
             fill_value=tokenizer.pad_token_id
         )
-        # print("catted:", torch.cat((toks[:-1], padding)))
-        # print("padding only:", padding)
         input_ids[i] = torch.cat((prompt_toks, output_toks, padding))[:-1]
         labels[i] = torch.cat((prompt_toks, output_toks, padding))[1:]
         response_mask = torch.full(
@@ -86,9 +83,8 @@ def run_tokenize_prompt_and_output(
             fill_value=False,
         )
         response_mask[len_prompt - 1:len_prompt + len_output - 1] = True
-        print("response mask ", response_mask)
-        # print("response mask i size", response_mask)
         response_masks[i] = response_mask
+
     return {
         "input_ids": input_ids,
         "labels": labels,
@@ -172,7 +168,23 @@ def run_compute_rollout_rewards(
                 Reward statistics to log. At minimum, include the mean total
                 and format rewards over the rollout batch.
     """
-    raise NotImplementedError
+    rollout_batch_size = len(rollout_responses)
+    raw_rewards = torch.empty((rollout_batch_size, ))
+    sum_total_reward = 0
+    sum_fmt_reward = 0
+    for i in range(rollout_batch_size):
+        reward_result = reward_fn(rollout_responses[i], repeated_ground_truths[i])
+        raw_rewards[i] = reward_result["reward"]
+        sum_total_reward += reward_result["reward"]
+        sum_fmt_reward += reward_result["format_reward"]
+    return (
+        raw_rewards,
+        {
+            "mean_total_reward": sum_total_reward / rollout_batch_size,
+            "mean_format_reward": sum_fmt_reward / rollout_batch_size, 
+        }
+    )
+
 
 
 def run_compute_group_normalized_rewards(
@@ -211,7 +223,20 @@ def run_compute_group_normalized_rewards(
                 your choice of other statistics to log (e.g. mean, std, max/min
                 of rewards).
     """
-    raise NotImplementedError
+    b = 0 # "none" case
+    if baseline == "mean":
+        # put every g consecutive elements into a row
+        raw_rewards = raw_rewards.reshape(-1, group_size)
+        b = raw_rewards.mean(dim=1, keepdim=True)
+    a = 1.0 # "none" case
+    if advantage_normalizer == "std":
+        raw_rewards = raw_rewards.reshape(-1, group_size)
+        a = raw_rewards.std(dim=1, keepdim=True) + advantage_eps
+    advantages = (raw_rewards - b) / a
+    return (
+        advantages.flatten(),
+        {},
+    )
 
 
 def run_compute_policy_gradient_loss(
@@ -258,7 +283,20 @@ def run_compute_policy_gradient_loss(
                 Statistics from the underlying loss call, such as
                 clip-fraction components.
     """
-    raise NotImplementedError
+    if not importance_reweighting_method == "none":
+        raise NotImplementedError
+    bsz = raw_rewards_or_advantages.shape[0]
+
+    # advantages are already repeated for the group
+    print("rwd shape:", raw_rewards_or_advantages.shape)
+    print("logprobs shape:", policy_log_probs.shape)
+    prod = raw_rewards_or_advantages * policy_log_probs # bsz x seqlen
+
+    return (
+        -prod,
+        {},
+    )
+
 
 
 def run_aggregate_loss_across_microbatch(
@@ -290,7 +328,15 @@ def run_aggregate_loss_across_microbatch(
             A scalar containing the average loss. Make sure you can later call
             backward on this loss.
     """
-    raise NotImplementedError
+    if not loss_normalization == "sequence":
+        raise NotImplementedError
+    mask = mask.float()
+    masked_loss = per_token_policy_gradient_loss * mask
+    num = torch.sum(masked_loss, dim=-1)
+    denom = torch.sum(mask, dim=-1)
+    avg_over_seqlen = num / denom
+    avg_over_bsz = torch.mean(avg_over_seqlen, dim=-1)
+    return avg_over_bsz
 
 
 def run_grpo_train_step(
@@ -379,7 +425,80 @@ def run_grpo_train_step(
                 Dict with metadata from the underlying loss call, gradient norm
                 before clipping, and any other statistics you might want to log.
     """
-    raise NotImplementedError
+    result = run_tokenize_prompt_and_output(repeated_prompts, rollout_responses, tokenizer)
+    input_ids = result["input_ids"]
+    labels = result["labels"]
+    response_mask = result["response_mask"]
+    microbatch_size = len(repeated_prompts) // gradient_accumulation_steps
+    loss = 0
+    token_entropy = []
+
+    raw_rewards, reward_means = run_compute_rollout_rewards(
+        reward_fn, 
+        rollout_responses, 
+        repeated_ground_truths
+    )
+
+    advantages, _ = run_compute_group_normalized_rewards(
+        raw_rewards,
+        group_size, 
+        baseline,
+        advantage_eps,
+        advantage_normalizer
+    )
+
+    for i in range(0, len(input_ids), microbatch_size):
+        inputs_microbatch = input_ids[i:i+microbatch_size]
+        labels_microbatch = labels[i:i+microbatch_size]
+        response_mask_microbatch = response_mask[i:i+microbatch_size]
+        advantages_microbatch = advantages[i:i+microbatch_size].unsqueeze(-1)
+        old_log_probs_microbatch = old_log_probs[i:i+microbatch_size]
+
+        result = run_get_response_log_probs(
+            model,
+            inputs_microbatch,
+            labels_microbatch,
+            return_token_entropy=True,
+        )
+        log_probs_microbatch = result["log_probs"]
+        token_entropy.append(result.get("token_entropy").detach())
+
+        per_token_loss_microbatch, _ = run_compute_policy_gradient_loss(
+            advantages_microbatch,
+            log_probs_microbatch,
+            importance_reweighting_method,
+            old_log_probs_microbatch, 
+            cliprange,
+            response_mask_microbatch,
+        )
+
+        loss_microbatch = run_aggregate_loss_across_microbatch(
+            per_token_loss_microbatch,
+            response_mask_microbatch,
+            loss_normalization,
+            normalization_constant,
+        )
+
+        loss_microbatch *= (len(inputs_microbatch) / len(input_ids)) 
+        loss_microbatch.backward()
+        loss += loss_microbatch.detach()
+
+    if max_grad_norm is not None:
+        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=max_grad_norm)
+    else:
+        grads = [p.grad for p in model.parameters() if p.grad is not None]
+        grad_norm = torch.nn.utils.get_total_norm(grads, norm_type=2.0)
+    optimizer.step()
+    optimizer.zero_grad()
+
+    return loss, {
+        "loss": loss, 
+        "grad_norm": grad_norm,
+        # per seq mean, then mean over sequences (as opposed to global mean)
+        "token_entropy": run_aggregate_loss_across_microbatch(torch.cat(token_entropy, dim=0), response_mask).item(),
+        "train_rewards": reward_means
+    }
+
 
 
 """
