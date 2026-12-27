@@ -38,7 +38,7 @@ if SUNET_ID == "TODO":
 GPU = os.environ.get("MODAL_GPU", "B200:2")
 MAX_CONTAINERS = 4
 REMOTE_ROOT = "/root"
-RUN_TIMEOUT_SECONDS = 60 * 60
+RUN_TIMEOUT_SECONDS = 2 * 60 * 60
 WANDB_SECRET_NAME = "wandb"
 
 app = modal.App(f"cs336-a5-rlvr-{SUNET_ID}")
@@ -72,6 +72,7 @@ image = (
     .env({"MODAL_GPU": GPU, "HF_HOME": HF_CACHE_MOUNT_PATH})
     .workdir(REMOTE_ROOT)
     .add_local_dir("cs336_alignment", f"{REMOTE_ROOT}/cs336_alignment")
+    .add_local_dir("configs", f"{REMOTE_ROOT}/configs")
     .add_local_dir("data", f"{REMOTE_ROOT}/data")
     .add_local_dir("experiments", f"{REMOTE_ROOT}/experiments")
     .add_local_dir("scripts", f"{REMOTE_ROOT}/scripts")
@@ -91,7 +92,7 @@ def quote_command(command: list[str]) -> str:
     gpu=GPU,
     timeout=RUN_TIMEOUT_SECONDS,
     max_containers=MAX_CONTAINERS,
-    secrets=[hf_secret],
+    secrets=[hf_secret, wandb_secret],
     volumes={OUTPUTS_MOUNT_PATH: outputs_volume, HF_CACHE_MOUNT_PATH: hf_cache_volume},
 )
 def run_command(command: list[str]) -> str:

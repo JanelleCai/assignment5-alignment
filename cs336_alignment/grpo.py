@@ -294,8 +294,8 @@ def compute_policy_gradient_loss(
     bsz = raw_rewards_or_advantages.shape[0]
 
     # advantages are already repeated for the group
-    print("rwd shape:", raw_rewards_or_advantages.shape)
-    print("logprobs shape:", policy_log_probs.shape)
+    # print("rwd shape:", raw_rewards_or_advantages.shape)
+    # print("logprobs shape:", policy_log_probs.shape)
     prod = raw_rewards_or_advantages * policy_log_probs # bsz x seqlen
 
     return (
@@ -432,10 +432,11 @@ def grpo_train_step(
                 Dict with metadata from the underlying loss call, gradient norm
                 before clipping, and any other statistics you might want to log.
     """
+    device = next(model.parameters()).device
     result = tokenize_prompt_and_output(repeated_prompts, rollout_responses, tokenizer)
-    input_ids = result["input_ids"]
-    labels = result["labels"]
-    response_mask = result["response_mask"]
+    input_ids = result["input_ids"].to(device)
+    labels = result["labels"].to(device)
+    response_mask = result["response_mask"].to(device)
     microbatch_size = len(repeated_prompts) // gradient_accumulation_steps
     loss = 0
     token_entropy = []
@@ -453,13 +454,15 @@ def grpo_train_step(
         advantage_eps,
         advantage_normalizer
     )
-
+    advantages = advantages.to(device)
+    
     for i in range(0, len(input_ids), microbatch_size):
         inputs_microbatch = input_ids[i:i+microbatch_size]
         labels_microbatch = labels[i:i+microbatch_size]
         response_mask_microbatch = response_mask[i:i+microbatch_size]
         advantages_microbatch = advantages[i:i+microbatch_size].unsqueeze(-1)
-        old_log_probs_microbatch = old_log_probs[i:i+microbatch_size]
+        # TODO: old log probs support
+        # old_log_probs_microbatch = old_log_probs[i:i+microbatch_size]
 
         result = get_response_log_probs(
             model,
@@ -474,7 +477,7 @@ def grpo_train_step(
             advantages_microbatch,
             log_probs_microbatch,
             importance_reweighting_method,
-            old_log_probs_microbatch, 
+            None, 
             cliprange,
             response_mask_microbatch,
         )
