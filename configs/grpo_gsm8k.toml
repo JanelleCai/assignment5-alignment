@@ -1,0 +1,62 @@
+# GRPO (standard, on-policy) on GSM8K with OLMo-2-0425-1B.
+# Defaults follow the handout's suggested hyperparameters (section 4.3).
+#
+# Run:
+#   uv run python scripts/train_grpo.py --config configs/grpo_gsm8k.toml
+# Override any field from the command line (values are parsed as TOML):
+#   uv run python scripts/train_grpo.py --config configs/grpo_gsm8k.toml \
+#       --set training.seed=1 --set logging.use_wandb=false
+
+[model]
+name = "allenai/OLMo-2-0425-1B"
+dtype = "bfloat16"
+policy_device = "cuda:0"     # GPU for the trainable policy
+vllm_gpu = 1                 # GPU index for the vLLM rollout server
+vllm_gpu_memory_utilization = 0.9
+
+[data]
+prompt = "r1_zero"           # key into PROMPT_FILES in the script
+train_path = "data/gsm8k/train.jsonl"
+val_path = "data/gsm8k/test.jsonl"
+n_train_examples = 6400
+n_val_examples = 1024
+
+[sampling]
+temperature = 1.0
+top_p = 1.0
+max_tokens = 512
+stop = ["</answer>"]
+include_stop_str_in_output = true
+
+[training]
+seed = 0
+num_rollout_steps = 200
+learning_rate = 1e-5
+betas = [0.9, 0.95]
+weight_decay = 0.0
+rollout_batch_size = 256     # counts responses, not prompts
+train_batch_size = 256       # == rollout_batch_size for on-policy
+group_size = 8
+gradient_accumulation_steps = 32
+max_grad_norm = 1.0
+
+[grpo]
+baseline = "mean"                     # "mean" | "none"
+advantage_normalizer = "std"          # "std" | "none" | "mean"
+advantage_eps = 1e-6
+importance_reweighting_method = "none"  # "none" | "noclip" | "grpo" | "gspo"
+cliprange = 0.2                       # only used when reweighting is "grpo"/"gspo"
+loss_normalization = "sequence"       # "sequence" | "constant"
+# normalization_constant = 512        # required when loss_normalization = "constant"
+
+[eval]
+eval_every = 10              # rollout steps between validation runs
+log_rollouts_every = 40      # rollout steps between logging sample train rollouts
+n_rollouts_to_log = 8
+
+[logging]
+output_dir = "outputs/grpo"
+wandb_project = "cs336-a5-grpo"
+# wandb_entity = "your-entity"
+# run_name = "my_run"        # default: grpo_seed{training.seed}
+use_wandb = true
