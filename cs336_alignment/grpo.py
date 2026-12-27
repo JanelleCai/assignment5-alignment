@@ -340,6 +340,7 @@ def aggregate_loss_across_microbatch(
     masked_loss = per_token_policy_gradient_loss * mask
     num = torch.sum(masked_loss, dim=-1)
     denom = torch.sum(mask, dim=-1)
+    denom = torch.clamp(denom, min=1)
     avg_over_seqlen = num / denom
     avg_over_bsz = torch.mean(avg_over_seqlen, dim=-1)
     return avg_over_bsz
@@ -498,7 +499,9 @@ def grpo_train_step(
     else:
         grads = [p.grad for p in model.parameters() if p.grad is not None]
         grad_norm = torch.nn.utils.get_total_norm(grads, norm_type=2.0)
-    optimizer.step()
+
+    if torch.isfinite(grad_norm):
+        optimizer.step()
     optimizer.zero_grad()
 
     return loss, {

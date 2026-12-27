@@ -39,6 +39,7 @@ train_batch_size = 256       # == rollout_batch_size for on-policy
 group_size = 8
 gradient_accumulation_steps = 32
 max_grad_norm = 1.0
+max_consecutive_skips = 3       # stop after this many non-finite steps in a row
 
 [grpo]
 baseline = "mean"                     # "mean" | "none"

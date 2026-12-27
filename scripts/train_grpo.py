@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import math
 import random
 import tomllib
 from dataclasses import dataclass, field
@@ -82,6 +83,8 @@ class TrainingConfig:
     group_size: int = 8
     gradient_accumulation_steps: int = 32
     max_grad_norm: float | None = 1.0
+    # stop the run after this many consecutive skipped (non-finite grad) steps
+    max_consecutive_skips: int = 3
 
 
 @dataclass
@@ -368,11 +371,6 @@ def main() -> None:
     val_prompts, val_gts = load_split(cfg.data.val_path, template, cfg.data.n_val_examples)
     print(f"Loaded {len(train_prompts)} train / {len(val_prompts)} val examples; run dir: {run_dir}")
 
-    # TODO(you): the GRPO loop itself.
-    #   - every cfg.eval.eval_every steps: validation rewards
-    #   - every cfg.eval.log_rollouts_every steps: log sample rollouts
-
-
     # load policy + tokenizer
     policy, tokenizer = get_model_and_tokenizer(cfg.model.name, cfg.model.policy_device)
     # set model to training mode
@@ -398,6 +396,10 @@ def main() -> None:
 
     # TODO: impl shufflign data, not doing it since its just 1 epoch atm
 
+
+    n_skipped_total = 0
+    n_skipped_in_a_row = 0
+    stopped_early = False
 
     for i in range(cfg.training.num_rollout_steps):
         t0 = time.time()
@@ -455,6 +457,18 @@ def main() -> None:
 
         t_train = time.time() - t0 - t_gen - t_sync
 
+        # grpo_train_step skips optimizer.step() when grad_norm is non-finite
+        grad_norm = float(metadata["grad_norm"])
+        skipped = not math.isfinite(grad_norm)
+        if skipped:
+            n_skipped_total += 1
+            n_skipped_in_a_row += 1
+            print(f"WARNING step {i}: non-finite grad_norm={grad_norm}, loss={loss.item()}; "
+                  f"skipped optimizer step ({n_skipped_in_a_row} in a row, {n_skipped_total} total)",
+                  flush=True)
+        else:
+            n_skipped_in_a_row = 0
+
         # log metrics
         log = {
             "train/loss": loss.item(),
@@ -463,6 +477,8 @@ def main() -> None:
             # reward, format_reward
             **{f"train/{k}": v for k, v in metadata["train_rewards"].items()}, 
             "train/mean_response_len": sum(len(c.token_ids) for c in completions) / len(completions),
+            "train/skipped_step": int(skipped),
+            "train/n_skipped_total": n_skipped_total,
             "time/sync_s": t_sync,
             "time/generate_s": t_gen,
             "time/train_s": t_train,
@@ -509,6 +525,13 @@ def main() -> None:
         # also log it normally
         print(f"step {i}: " + " ".join(f"{k}={v:.4g}" for k, v in log.items() if isinstance(v, (int, float))), flush=True)
 
+        if n_skipped_in_a_row >= cfg.training.max_consecutive_skips:
+            print(f"STOPPING at step {i}: {n_skipped_in_a_row} consecutive non-finite steps "
+                  f"(max_consecutive_skips={cfg.training.max_consecutive_skips}). "
+                  f"Weights are from the last good step.", flush=True)
+            stopped_early = True
+            break
+
 
 
     server.stop()
@@ -519,6 +542,8 @@ def main() -> None:
     print(f"Saved final model to {final_dir}", flush=True)
 
     if run is not None:
+        run.summary["stopped_early"] = stopped_early
+        run.summary["n_skipped_total"] = n_skipped_total
         run.finish()
 
 
